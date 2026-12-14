@@ -1,1 +1,2 @@
 dev namespaces="app-base-checks" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIB39cvpF/kIQ+CQfE4MtFhxhWiWj9TM9c4VBa5MGLWe gh-spike-dev
+attacker namespaces="app-base-checks" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIET6JTn2L0pN2qFGcZzhYQMEPmNvH2eTWgm3WOzZB3aP gh-spike-attacker
