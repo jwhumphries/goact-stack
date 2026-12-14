@@ -1,5 +1,41 @@
+// Command goact-stack runs the Goact Stack server.
 package main
 
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/spf13/cobra"
+
+	"github.com/jwhumphries/goact-stack/internal/config"
+	"github.com/jwhumphries/goact-stack/version"
+)
+
 func main() {
-	Execute()
+	if err := newRootCmd().ExecuteContext(context.Background()); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func newRootCmd() *cobra.Command {
+	var configFile string
+	cmd := &cobra.Command{
+		Use:           "goact-stack",
+		Short:         "Goact Stack server",
+		Version:       version.Version,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Args:          cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(configFile)
+			if err != nil {
+				return err
+			}
+			return runServer(cmd.Context(), cfg)
+		},
+	}
+	cmd.PersistentFlags().StringVar(&configFile, "config", "", "yaml config file (default ./goact-stack.yaml if present)")
+	return cmd
 }

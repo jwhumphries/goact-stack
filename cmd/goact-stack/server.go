@@ -1,68 +1,139 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
-	"strings"
-
-	"goact-stack/internal/static"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
-	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
+
+	"github.com/jwhumphries/goact-stack/internal/config"
+	"github.com/jwhumphries/goact-stack/internal/handlers"
+	"github.com/jwhumphries/goact-stack/internal/repository"
+	"github.com/jwhumphries/goact-stack/internal/static"
+	"github.com/jwhumphries/goact-stack/version"
 )
 
-func runServer(cmd *cobra.Command, args []string) error {
-	port := viper.GetString("port")
+const maxBodyBytes = 64 * 1024
 
-	e := echo.New()
+func runServer(ctx context.Context, cfg config.Config) error {
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// Middleware
-	e.Use(middleware.Recover())
-	e.Use(middleware.RequestID())
-	e.Use(middleware.RequestLogger())
-	e.Use(middleware.Gzip())
-	e.Use(middleware.Secure())
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.Level()}))
 
-	// API routes
-	api := e.Group("/api")
-	api.GET("/health", healthHandler)
+	repo, err := repository.Open(cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := repo.Close(); err != nil {
+			logger.Error("closing database", "error", err)
+		}
+	}()
 
-	// Serve embedded frontend assets
-	distFS, err := fs.Sub(static.DistFS, "dist")
+	api := &handlers.API{Repo: repo}
+	dist, err := static.Dist()
+	if err != nil {
+		return fmt.Errorf("open embedded frontend: %w", err)
+	}
+	e, err := newServer(logger, cfg, api, dist)
 	if err != nil {
 		return err
 	}
 
-	// Static file handler with SPA fallback
-	fileServer := http.FileServer(http.FS(distFS))
-	e.GET("/*", func(c *echo.Context) error {
-		path := c.Request().URL.Path
-
-		// Try to serve the file directly
-		if path != "/" && !strings.HasSuffix(path, "/") {
-			// Check if file exists in embedded FS
-			if f, err := distFS.Open(strings.TrimPrefix(path, "/")); err == nil {
-				_ = f.Close()
-				fileServer.ServeHTTP(c.Response(), c.Request())
-				return nil
-			}
-		}
-
-		// Fallback to index.html for SPA routing
-		c.Request().URL.Path = "/"
-		fileServer.ServeHTTP(c.Response(), c.Request())
-		return nil
-	})
-
-	slog.Info("Starting server", "port", port)
-	return e.Start(port)
+	logger.Info("starting server", "addr", cfg.Addr, "version", version.Version)
+	return echo.StartConfig{
+		Address:         cfg.Addr,
+		HideBanner:      true,
+		HidePort:        true,
+		GracefulTimeout: 10 * time.Second,
+		BeforeServeFunc: func(s *http.Server) error {
+			s.ReadHeaderTimeout = 10 * time.Second
+			return nil
+		},
+	}.Start(ctx, e)
 }
 
-func healthHandler(c *echo.Context) error {
-	return c.JSON(http.StatusOK, map[string]string{
-		"status": "ok",
+// newServer builds Echo with its middleware and the one route table. It has
+// no side effects, so tests build it too.
+func newServer(logger *slog.Logger, cfg config.Config, api *handlers.API, dist fs.FS) (*echo.Echo, error) {
+	e := echo.NewWithConfig(echo.Config{
+		Logger:           logger,
+		HTTPErrorHandler: handlers.ErrorHandler(logger),
+		IPExtractor:      echo.ExtractIPFromXFFHeader(),
 	})
+
+	requestID, err := middleware.RequestIDConfig{}.ToMiddleware()
+	if err != nil {
+		return nil, err
+	}
+	bodyLimit, err := middleware.BodyLimitConfig{LimitBytes: maxBodyBytes}.ToMiddleware()
+	if err != nil {
+		return nil, err
+	}
+	secureCfg := middleware.DefaultSecureConfig
+	if cfg.SecureCookies {
+		secureCfg.HSTSMaxAge = int((365 * 24 * time.Hour).Seconds())
+	}
+	secure, err := secureCfg.ToMiddleware()
+	if err != nil {
+		return nil, err
+	}
+	csrf, err := middleware.CSRFConfig{
+		CookiePath:     "/",
+		CookieSameSite: http.SameSiteLaxMode,
+		CookieSecure:   cfg.SecureCookies,
+		CookieHTTPOnly: true,
+	}.ToMiddleware()
+	if err != nil {
+		return nil, err
+	}
+
+	e.Use(middleware.Recover())
+	e.Use(requestID)
+	e.Use(requestLogger(logger))
+	e.Use(bodyLimit)
+	e.Use(secure)
+
+	e.GET("/healthz", handlers.Healthz)
+
+	apiGroup := e.Group("/api", csrf)
+	apiGroup.GET("/notes", api.Notes)
+	apiGroup.POST("/notes", api.CreateNote)
+	apiGroup.DELETE("/notes/:id", api.DeleteNote)
+	apiGroup.RouteNotFound("/*", func(*echo.Context) error { return echo.ErrNotFound })
+
+	handlers.RegisterSPA(e, dist)
+	return e, nil
+}
+
+func requestLogger(logger *slog.Logger) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			req := c.Request()
+			if req.URL.Path == "/healthz" {
+				return next(c)
+			}
+			// Snapshot before next: the SPA fallback may rewrite the path.
+			method, path, start := req.Method, req.URL.Path, time.Now()
+			err := next(c)
+			_, status := echo.ResolveResponseStatus(c.Response(), err)
+			logger.Info("request",
+				"method", method,
+				"path", path,
+				"status", status,
+				"duration", time.Since(start).String(),
+				"requestId", c.Response().Header().Get(echo.HeaderXRequestID),
+			)
+			return err
+		}
+	}
 }

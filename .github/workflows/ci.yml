@@ -1,18 +1,16 @@
-name: CI
+name: ci
 
 on:
   pull_request:
-    branches: [main]
-  push:
-    branches: [main]
-    tags: ['v*']
 
 permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   checks:
     permissions:
       contents: read
-    uses: ./.github/workflows/checks.yml
-    with:
-      required-checks: lint,test
+    uses: jwhumphries/app-base/.github/workflows/checks.yml@72241757aa2994bc8ca963ffa0187f3c37b8f8d5 # v0.3.0

@@ -1,5 +1,5 @@
+// Package version holds the build version, stamped at link time.
 package version
 
-// Tag is the version tag injected at build time via ldflags.
-// Example: go build -ldflags "-X goact-stack/version.Tag=v1.0.0"
-var Tag = "dev"
+// Version is set with -ldflags "-X <module>/version.Version=...".
+var Version = "dev"
