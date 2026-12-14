@@ -1,0 +1,100 @@
+name: checks
+
+on:
+  workflow_call:
+    inputs:
+      required-checks:
+        description: Comma list of checks the attestation must name
+        type: string
+        default: lint,test
+      allowed-signers-path:
+        description: Path of allowed_signers, always read from the default branch
+        type: string
+        default: .attest/allowed_signers
+    outputs:
+      verified:
+        description: "'true' when a valid attestation let the checks be skipped"
+        value: ${{ jobs.checks.outputs.verified }}
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The attestation is for the PR head tree, not refs/pull/N/merge.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+
+      - name: Fetch attestations and default-branch signers
+        run: |
+          git fetch --depth=1 --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+          git fetch --depth=1 --no-tags origin '+refs/notes/checks:refs/notes/checks' \
+            || echo "::notice::remote has no refs/notes/checks"
+
+      - name: Verify attestation
+        id: verify
+        env:
+          REQUIRED: ${{ inputs.required-checks }}
+          ALLOWED_PATH: ${{ inputs.allowed-signers-path }}
+          NS: app-base-checks
+          SIG_BEGIN: '-----BEGIN SSH SIGNATURE-----'
+        run: |
+          set -uo pipefail
+          t="$(mktemp -d)"
+          out() { echo "verified=$1" >> "$GITHUB_OUTPUT"; echo "attestation: $2" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          fail() { echo "::warning::attestation INVALID: $1"; out false "invalid ($1)"; }
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          echo "commit $(git rev-parse HEAD) tree $tree default=${DEFAULT_BRANCH} $(ssh -V 2>&1)"
+
+          git show "origin/${DEFAULT_BRANCH}:${ALLOWED_PATH}" > "$t/allowed" 2>/dev/null && [ -s "$t/allowed" ] \
+            || { echo "::notice::no ${ALLOWED_PATH} on ${DEFAULT_BRANCH}"; out false "no signers"; }
+          git diff --quiet "origin/${DEFAULT_BRANCH}" HEAD -- "${ALLOWED_PATH}" \
+            || echo "::warning::${ALLOWED_PATH} differs on this ref; ignored, using ${DEFAULT_BRANCH}'s copy"
+
+          note="$(git notes --ref=checks list "$tree" 2>/dev/null)" \
+            || { echo "::notice::no attestation for tree $tree"; out false missing; }
+          git cat-file blob "$note" > "$t/note"
+
+          [ "$(grep -cxF -- "$SIG_BEGIN" "$t/note")" = 1 ] || fail "need exactly one signature block"
+          awk -v b="$SIG_BEGIN" '$0==b{exit} {print}' "$t/note" > "$t/statement"
+          awk -v b="$SIG_BEGIN" '$0==b{f=1} f{print}' "$t/note" > "$t/sig"
+          field() { awk -v k="$1" '$1==k{sub(/^[^ ]+ /,""); print; n++} END{exit n!=1}' "$t/statement"; }
+          [ "$(head -1 "$t/statement")" = attest-v1 ] || fail "unknown statement version"
+          signer="$(field signer)" || fail "need exactly one signer"
+          st_tree="$(field tree)" || fail "need exactly one tree"
+          st_checks="$(field checks)" || fail "need exactly one checks line"
+          field module >/dev/null || fail "need exactly one module line"
+
+          ssh-keygen -Y verify -f "$t/allowed" -I "$signer" -n "$NS" -s "$t/sig" < "$t/statement" \
+            || fail "signature check failed for '$signer'"
+          [ "$st_tree" = "$tree" ] || fail "statement is for tree $st_tree"
+          IFS=, read -r -a req <<< "$REQUIRED"
+          for c in ${req[@]+"${req[@]}"}; do
+            case ",$st_checks," in *",$c,"*) ;; *) fail "check '$c' not attested" ;; esac
+          done
+          echo "verified tree $tree signed by $signer checks=$st_checks"
+          out true "verified ($signer, $st_checks)"
+
+      - name: Skip checks (attestation verified)
+        if: steps.verify.outputs.verified == 'true'
+        run: echo "SKIPPED checks; tree attested"
+
+      - name: Run checks (stub, no valid attestation)
+        if: steps.verify.outputs.verified != 'true'
+        run: |
+          echo "RUNNING checks (stub)"
+          sleep 5
