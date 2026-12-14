@@ -1,21 +1,25 @@
-import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
-import tailwindcss from "@tailwindcss/vite";
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import {defineConfig} from 'vite';
+
+// The compose service that runs the Go server.
+const backend = 'http://app:8080';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: {
-    outDir: "../internal/static/dist",
+    outDir: '../internal/static/dist',
+    // public/.gitkeep is copied back after the empty, keeping the embed dir tracked.
     emptyOutDir: true,
   },
   server: {
     host: true,
-    port: 3000,
+    port: 5173,
+    strictPort: true,
+    allowedHosts: ['vite'],
     proxy: {
-      "/api": {
-        target: "http://localhost:8080",
-        changeOrigin: true,
-      },
+      '/api': {target: backend},
+      '/healthz': {target: backend},
     },
   },
 });

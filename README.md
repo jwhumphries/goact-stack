@@ -1,196 +1,87 @@
-# GoAct Stack
+# Goact Stack
 
-A full-stack web application boilerplate using Go, React, and modern tooling.
+A React SPA (Vite) served by a Go JSON API (Echo v5), from the app-base
+`spa/` template. It ships one worked resource, notes, end to end.
 
-## Tech Stack
+Host tools: git, docker, [go-task](https://taskfile.dev), dagger and Go.
+bun runs only in containers.
 
-### Backend
-- **Go** - Backend language
-- **Echo** - Web framework
-- **Cobra** - CLI framework
-- **Viper** - Configuration management
-- **Air** - Hot-reload for development
+## Run
 
-### Frontend
-- **React 19** - UI library
-- **TypeScript** - Type-safe JavaScript
-- **Vite** - Build tool and dev server
-- **Tailwind CSS v4** - Utility-first CSS
-- **HeroUI v3** - Component library (beta)
-
-### Tooling
-- **Bun** - JavaScript package manager
-- **Dagger** - CI/CD pipelines
-- **Docker Compose** - Development environment
-- **Taskfile** - Task runner
-
-## Quick Start
-
-### Prerequisites
-- Docker and Docker Compose
-- [Task](https://taskfile.dev/) (optional, for task commands)
-
-### Development
-
-Start the development environment:
-
-```bash
-# With Task
-task dev
-
-# Or directly with Docker Compose
-docker compose up --build
+```sh
+task dev        # http://localhost:8080: Vite with HMR, proxying /api and /healthz to Go (air)
+task dev:logs   # follow both containers
+task dev:stop   # stop; the database, caches and node_modules stay in named volumes
 ```
 
-This starts:
-- **Go backend** on `http://localhost:8080` (with Air hot-reload)
-- **Vite dev server** on `http://localhost:3000` (with HMR)
+Config is `GOACT_STACK_*` environment variables (`ADDR`, `LOG_LEVEL`,
+`DB_PATH`, `SECURE_COOKIES`) or an optional `goact-stack.yaml` (`--config`).
 
-The Vite dev server proxies `/api/*` requests to the Go backend.
+## Test and build
 
-### Available Tasks
-
-```bash
-task              # List all available tasks
-
-# Development
-task dev          # Start dev environment
-task dev-stop     # Stop dev environment
-task dev-logs     # View logs
-task dev-shell    # Open shell in container
-
-# Build & Release
-task build        # Build production container via Dagger
-task build-local  # Build Go binary locally
-
-# Testing & Linting
-task test         # Run Go tests
-task lint         # Run Go linter
-task lint-frontend # Run ESLint
-task typecheck    # Run TypeScript type-check
-task check        # Run all checks
-
-# Formatting
-task fmt          # Format Go code
-task fmt-frontend # Format frontend code
-
-# Cleanup
-task clean        # Remove build artifacts
-task clean-docker # Remove Docker volumes
+```sh
+task check      # Go lint + tests (-race), ESLint, typecheck, Prettier, Vitest
+task lint       # golangci-lint and ESLint only
+task test       # Go tests and Vitest only
+task fmt        # format Go and frontend code in place
+task generate   # Vite build into internal/static/dist (needed before go build serves the SPA)
+task build      # bin/goact-stack with the frontend embedded
+task release    # release image loaded into Docker as goact-stack:<version>
 ```
 
-## Project Structure
+Everything runs through the shared Dagger module (`dagger.json` toolchain
+`app-base`). `go build ./...` works on a fresh clone: the committed
+`internal/static/dist/.gitkeep` keeps `go:embed` compiling.
 
-```
-goact-stack/
-├── cmd/goact-stack/     # Application entry point
-│   ├── main.go          # Main function
-│   ├── root.go          # Cobra root command + Viper config
-│   ├── server.go        # Echo server setup
-│   └── version.go       # Version command
-├── internal/
-│   └── static/          # Embedded frontend assets
-│       └── static.go    # Go embed directive
-├── frontend/            # React frontend
-│   ├── src/
-│   │   ├── main.tsx     # React entry point
-│   │   ├── App.tsx      # Main component
-│   │   └── index.css    # Tailwind + HeroUI styles
-│   ├── package.json
-│   ├── vite.config.ts
-│   └── tsconfig.json
-├── version/             # Version package for ldflags
-├── scripts/             # Development scripts
-├── .dagger/             # Dagger CI/CD pipeline
-├── docker-compose.yml   # Dev environment
-├── Dockerfile           # Multi-stage build
-├── Taskfile.yml         # Task definitions
-└── .air.toml            # Air hot-reload config
+## Attested pushes
+
+```sh
+task setup           # once per clone: use .githooks/pre-push, report what is missing
+task attest:verify   # check the attestation for HEAD's tree
 ```
 
-## Configuration
+The pre-push hook runs `dagger check` on the committed tree being pushed,
+signs the result and pushes it as a git note, so CI can skip the checks.
+`git push --no-verify` skips it and CI runs the checks instead. Key setup and
+details: `attest init` and app-base's `attest/README.md`.
 
-Configuration can be provided via:
-1. Config file (`goact-stack.yaml`)
-2. Environment variables (prefixed with `GOACT_`)
-3. CLI flags
+## Release and deploy
 
-| Setting | Flag | Env Var | Default |
-|---------|------|---------|---------|
-| Port | `--port` | `GOACT_PORT` | `:8080` |
-| Log Level | `--log-level` | `GOACT_LOG_LEVEL` | `info` |
-
-## Production Build
-
-The production build embeds the frontend assets into the Go binary for single-file deployment:
-
-```bash
-# Build via Dagger (recommended)
-task build
-
-# Or build locally
-cd frontend && bun install && bun run build && cd ..
-go build -ldflags "-X goact-stack/version.Tag=$(git describe --tags)" \
-  -o ./bin/goact-stack ./cmd/goact-stack/
+```sh
+task release:tag TAG=v0.1.0             # tag origin/main; the release workflow publishes
+task deploy:fly DIGEST=sha256:<digest>  # deploy or roll back a published digest
+task deploy:helm CHART_VERSION=0.1.0    # install the published chart in the current kube context
 ```
 
-## CI/CD with Dagger
+A `v*` tag runs `.github/workflows/release.yml`, which calls app-base's
+reusable release workflow: verify-or-run the checks, publish
+`ghcr.io/jwhumphries/goact-stack`, push the chart stamped with the image
+digest, and deploy that digest to fly.io once `fly: true` is set. Pull
+requests run `.github/workflows/ci.yml` (verify-or-run only). Setup: app-base
+`docs/ci.md`, `docs/deploy-fly.md`, `docs/deploy-helm.md`.
 
-The Dagger pipeline provides:
-- `lint` - Go linting with golangci-lint
-- `lint-frontend` - ESLint for TypeScript/React
-- `typecheck` - TypeScript type checking
-- `test` - Go tests
-- `build` - Full build (lint → test → build assets → compile)
-- `release` - Production container image
+## Layout
 
-```bash
-# Run individual steps
-dagger call lint --source=.
-dagger call test --source=.
-dagger call typecheck --source=.
+| Path | What |
+|---|---|
+| `cmd/goact-stack/` | cobra root, `runServer`, `newServer` (the route table) |
+| `internal/config/` | the only reader of viper and the environment |
+| `internal/handlers/` | handlers on one `API` struct, SPA fallback, error handler |
+| `internal/repository/` | GORM + SQLite; the only package importing gorm |
+| `internal/model/` | stored and JSON types |
+| `internal/static/` | `//go:embed all:dist` of the Vite build |
+| `version/` | `Version`, stamped with `-ldflags -X` |
+| `frontend/src/api/` | the fetch client, API types and TanStack Query hooks |
+| `frontend/src/pages/` | one route element per file |
 
-# Full build
-dagger call build --source=.
-
-# Production release
-dagger call release --source=.
-```
-
-## API Endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/health` | Health check endpoint |
-
-## Adding New Features
-
-### Adding API Endpoints
-
-Edit `cmd/goact-stack/server.go`:
-
-```go
-api := e.Group("/api")
-api.GET("/health", healthHandler)
-api.GET("/users", usersHandler)  // Add new endpoint
-```
-
-### Adding React Components
-
-Use HeroUI v3 components:
-
-```tsx
-import { Button, Card } from "@heroui/react";
-
-// HeroUI v3 uses compound components
-<Card>
-  <Card.Header>
-    <Card.Title>Title</Card.Title>
-  </Card.Header>
-  <Card.Content>Content</Card.Content>
-</Card>
-```
+Authentication is not in the template. The planned add-on is argon2id
+password hashing with server-side sessions in the database (BandWidth's
+approach). CSRF protection is Echo's `Sec-Fetch-Site` check on `/api`, with
+no tokens. Browsers send that header only to https or localhost origins, so
+in dev open `http://localhost:8080`, not a LAN address; non-browser clients
+send `Sec-Fetch-Site: same-origin` on writes.
 
 ## License
 
-MIT
+Copyright (C) 2026 John Humphries. Licensed under the GNU Affero General Public
+License v3.0; see [LICENSE](LICENSE).
